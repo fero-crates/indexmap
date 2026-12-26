@@ -1,0 +1,700 @@
+//! Insertion-ordered hash set ([`IndexSet`]) and its iterator types.
+
+use std::{
+    cmp::Ordering,
+    fmt,
+    hash::{BuildHasher, Hash, RandomState},
+    iter::{DoubleEndedIterator, ExactSizeIterator, Extend, FromIterator, IntoIterator, Iterator},
+    ops::Index,
+};
+
+use crate::{
+    equivalent::Equivalent,
+    map::{Drain as MapDrain, IndexMap, IntoKeys, Keys},
+};
+
+/// A hash set where the iteration order of values is independent of their hash values.
+///
+/// Backed directly by [`IndexMap<T, (), S>`], `IndexSet` preserves insertion order, supports O(1)
+/// positional indexing (`get_index`, `set[i]`), O(1) `swap_remove`, order-preserving
+/// `shift_remove`, sorting, and ordered set algebra iterators.
+pub struct IndexSet<T, S = RandomState> {
+    map: IndexMap<T, (), S>,
+}
+
+impl<T> IndexSet<T, RandomState> {
+    /// Creates an empty `IndexSet`.
+    #[inline]
+    pub fn new() -> IndexSet<T, RandomState> {
+        IndexSet::with_hasher(RandomState::new())
+    }
+
+    /// Creates an empty `IndexSet` with preallocated space for at least `capacity` elements.
+    #[inline]
+    pub fn with_capacity(capacity: usize) -> IndexSet<T, RandomState> {
+        IndexSet::with_capacity_and_hasher(capacity, RandomState::new())
+    }
+}
+
+impl<T, S> IndexSet<T, S> {
+    /// Creates an empty `IndexSet` using `hash_builder`.
+    #[inline]
+    pub fn with_hasher(hash_builder: S) -> IndexSet<T, S> {
+        IndexSet {
+            map: IndexMap::with_hasher(hash_builder),
+        }
+    }
+
+    /// Creates an empty `IndexSet` with space for `capacity` elements using `hash_builder`.
+    #[inline]
+    pub fn with_capacity_and_hasher(capacity: usize, hash_builder: S) -> IndexSet<T, S> {
+        IndexSet {
+            map: IndexMap::with_capacity_and_hasher(capacity, hash_builder),
+        }
+    }
+
+    /// Returns the number of elements the set can hold without reallocating.
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        self.map.capacity()
+    }
+
+    /// Returns the number of elements in the set.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    /// Returns `true` if the set contains no elements.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    /// Returns a reference to the set's `BuildHasher`.
+    #[inline]
+    pub fn hasher(&self) -> &S {
+        self.map.hasher()
+    }
+
+    /// Reserves capacity for at least `additional` more elements.
+    pub fn reserve(&mut self, additional: usize) {
+        self.map.reserve(additional);
+    }
+
+    /// Shrinks the capacity of the set as much as possible.
+    pub fn shrink_to_fit(&mut self) {
+        self.map.shrink_to_fit();
+    }
+
+    /// Shrinks the capacity of the set with a lower bound of `min_capacity`.
+    pub fn shrink_to(&mut self, min_capacity: usize) {
+        self.map.shrink_to(min_capacity);
+    }
+
+    /// Removes all elements while keeping allocated capacity.
+    pub fn clear(&mut self) {
+        self.map.clear();
+    }
+
+    /// Shortens the set, keeping the first `len` elements and dropping the rest.
+    pub fn truncate(&mut self, len: usize) {
+        self.map.truncate(len);
+    }
+
+    /// Returns a reference to the element at positional `index`, if present.
+    #[inline]
+    pub fn get_index(&self, index: usize) -> Option<&T> {
+        self.map.get_index(index).map(|(k, _)| k)
+    }
+
+    /// Returns a reference to the first element, or `None` if empty.
+    #[inline]
+    pub fn first(&self) -> Option<&T> {
+        self.get_index(0)
+    }
+
+    /// Returns a reference to the last element, or `None` if empty.
+    #[inline]
+    pub fn last(&self) -> Option<&T> {
+        self.map.last().map(|(k, _)| k)
+    }
+
+    /// Removes and returns the last element in O(1).
+    pub fn pop(&mut self) -> Option<T> {
+        self.map.pop().map(|(k, _)| k)
+    }
+
+    /// Removes and returns the element at `index` in O(1) by swapping with the last element.
+    pub fn swap_remove_index(&mut self, index: usize) -> Option<T> {
+        self.map.swap_remove_index(index).map(|(k, _)| k)
+    }
+
+    /// Removes and returns the element at `index`, shifting subsequent elements left.
+    pub fn shift_remove_index(&mut self, index: usize) -> Option<T> {
+        self.map.shift_remove_index(index).map(|(k, _)| k)
+    }
+
+    /// Swaps the positions of elements `a` and `b` in O(1).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `a` or `b` is out of bounds.
+    pub fn swap_indices(&mut self, a: usize, b: usize) {
+        self.map.swap_indices(a, b);
+    }
+
+    /// Moves the element at `from` to `to`, shifting intervening elements.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `from` or `to` is out of bounds.
+    pub fn move_index(&mut self, from: usize, to: usize) {
+        self.map.move_index(from, to);
+    }
+
+    /// Reverses the order of all elements in place.
+    pub fn reverse(&mut self) {
+        self.map.reverse();
+    }
+
+    /// Retains only elements satisfying `keep`, preserving relative order.
+    pub fn retain<F: FnMut(&T) -> bool>(&mut self, mut keep: F) {
+        self.map.retain(|k, _| keep(k));
+    }
+
+    /// Clears the set and returns all elements as a draining iterator in insertion order.
+    pub fn drain(&mut self) -> Drain<T> {
+        Drain {
+            inner: self.map.drain(),
+        }
+    }
+
+    /// Sorts the set's elements in place using a stable sort.
+    pub fn sort(&mut self)
+    where
+        T: Ord,
+    {
+        self.map.sort_keys();
+    }
+
+    /// Sorts the set's elements in place using an unstable sort.
+    pub fn sort_unstable(&mut self)
+    where
+        T: Ord,
+    {
+        self.map.sort_unstable_keys();
+    }
+
+    /// Sorts the set's elements in place using a stable comparator.
+    pub fn sort_by<F: FnMut(&T, &T) -> Ordering>(&mut self, mut cmp: F) {
+        self.map.sort_by(|a, _, b, _| cmp(a, b));
+    }
+
+    /// Sorts the set's elements in place using an unstable comparator.
+    pub fn sort_unstable_by<F: FnMut(&T, &T) -> Ordering>(&mut self, mut cmp: F) {
+        self.map.sort_unstable_by(|a, _, b, _| cmp(a, b));
+    }
+
+    /// Binary searches this sorted set for `value`.
+    pub fn binary_search(&self, value: &T) -> Result<usize, usize>
+    where
+        T: Ord,
+    {
+        self.map.binary_search_keys(value)
+    }
+
+    /// Binary searches this set using comparator `f`.
+    pub fn binary_search_by<F: FnMut(&T) -> Ordering>(&self, mut f: F) -> Result<usize, usize> {
+        self.map.binary_search_by(|k, _| f(k))
+    }
+
+    /// Returns an iterator over elements in insertion order.
+    #[inline]
+    pub fn iter(&self) -> Iter<'_, T> {
+        Iter {
+            inner: self.map.keys(),
+        }
+    }
+}
+
+impl<T: Hash + Eq, S: BuildHasher> IndexSet<T, S> {
+    /// Returns the index of `value` if it is present in the set.
+    #[inline]
+    pub fn get_index_of<Q: ?Sized + Hash + Equivalent<T>>(&self, value: &Q) -> Option<usize> {
+        self.map.get_index_of(value)
+    }
+
+    /// Returns `true` if `value` is in the set.
+    #[inline]
+    pub fn contains<Q: ?Sized + Hash + Equivalent<T>>(&self, value: &Q) -> bool {
+        self.map.contains_key(value)
+    }
+
+    /// Returns a reference to the stored element equivalent to `value`, if present.
+    #[inline]
+    pub fn get<Q: ?Sized + Hash + Equivalent<T>>(&self, value: &Q) -> Option<&T> {
+        self.map.get_key_value(value).map(|(k, _)| k)
+    }
+
+    /// Returns `(index, &element)` for `value`, if present.
+    #[inline]
+    pub fn get_full<Q: ?Sized + Hash + Equivalent<T>>(&self, value: &Q) -> Option<(usize, &T)> {
+        self.map.get_full(value).map(|(i, k, _)| (i, k))
+    }
+
+    /// Inserts `value` into the set.
+    ///
+    /// Returns `true` if the value was newly inserted, or `false` if an equivalent value was
+    /// already present.
+    pub fn insert(&mut self, value: T) -> bool {
+        self.map.insert(value, ()).is_none()
+    }
+
+    /// Inserts `value` and returns `(index, newly_inserted)`.
+    pub fn insert_full(&mut self, value: T) -> (usize, bool) {
+        let (idx, old) = self.map.insert_full(value, ());
+        (idx, old.is_none())
+    }
+
+    /// Inserts `value` at positional `index`, shifting subsequent elements right.
+    ///
+    /// Returns `true` if newly inserted, or `false` if an equivalent element already existed
+    /// (in which case it is moved to `index`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `index > self.len()`.
+    pub fn shift_insert(&mut self, index: usize, value: T) -> bool {
+        self.map.shift_insert(index, value, ()).is_none()
+    }
+
+    /// Adds `value` to the set, replacing and returning any existing equivalent element in place.
+    pub fn replace(&mut self, value: T) -> Option<T> {
+        self.replace_full(value).1
+    }
+
+    /// Adds `value` to the set, replacing any existing equivalent element and returning
+    /// `(index, previous_element)`.
+    pub fn replace_full(&mut self, value: T) -> (usize, Option<T>) {
+        if let Some(idx) = self.get_index_of(&value) {
+            let old = std::mem::replace(&mut self.map.core.entries[idx].key, value);
+            return (idx, Some(old));
+        }
+        let (idx, _) = self.map.insert_full(value, ());
+        (idx, None)
+    }
+
+    /// Removes `value` in O(1) by swapping with the last element, returning `true` if present.
+    pub fn swap_remove<Q: ?Sized + Hash + Equivalent<T>>(&mut self, value: &Q) -> bool {
+        self.map.swap_remove(value).is_some()
+    }
+
+    /// Removes `value` in O(1) (swap-remove) and returns `(old_index, element)`.
+    pub fn swap_remove_full<Q: ?Sized + Hash + Equivalent<T>>(
+        &mut self,
+        value: &Q,
+    ) -> Option<(usize, T)> {
+        self.map.swap_remove_full(value).map(|(i, k, _)| (i, k))
+    }
+
+    /// Removes `value` while preserving the relative order of remaining elements (O(n)),
+    /// returning `true` if present.
+    pub fn shift_remove<Q: ?Sized + Hash + Equivalent<T>>(&mut self, value: &Q) -> bool {
+        self.map.shift_remove(value).is_some()
+    }
+
+    /// Removes `value` while preserving order and returns `(old_index, element)`.
+    pub fn shift_remove_full<Q: ?Sized + Hash + Equivalent<T>>(
+        &mut self,
+        value: &Q,
+    ) -> Option<(usize, T)> {
+        self.map.shift_remove_full(value).map(|(i, k, _)| (i, k))
+    }
+
+    /// Returns an iterator over elements in `self` that are not in `other`, in `self`'s order.
+    pub fn difference<'a, S2: BuildHasher>(
+        &'a self,
+        other: &'a IndexSet<T, S2>,
+    ) -> Difference<'a, T, S2> {
+        Difference {
+            iter: self.iter(),
+            other,
+        }
+    }
+
+    /// Returns an iterator over elements present in both `self` and `other`, in `self`'s order.
+    pub fn intersection<'a, S2: BuildHasher>(
+        &'a self,
+        other: &'a IndexSet<T, S2>,
+    ) -> Intersection<'a, T, S2> {
+        Intersection {
+            iter: self.iter(),
+            other,
+        }
+    }
+
+    /// Returns an iterator over elements in either `self` or `other` (without duplicates):
+    /// all elements of `self` in order, followed by elements of `other` not in `self`.
+    pub fn union<'a, S2: BuildHasher>(&'a self, other: &'a IndexSet<T, S2>) -> Union<'a, T, S> {
+        Union {
+            first: self.iter(),
+            second: other.difference(self),
+        }
+    }
+
+    /// Returns an iterator over elements in `self` or `other`, but not both.
+    pub fn symmetric_difference<'a, S2: BuildHasher>(
+        &'a self,
+        other: &'a IndexSet<T, S2>,
+    ) -> SymmetricDifference<'a, T, S, S2> {
+        SymmetricDifference {
+            first: self.difference(other),
+            second: other.difference(self),
+        }
+    }
+
+    /// Returns `true` if `self` and `other` have no elements in common.
+    pub fn is_disjoint<S2: BuildHasher>(&self, other: &IndexSet<T, S2>) -> bool {
+        if self.len() <= other.len() {
+            for item in self.iter() {
+                if other.contains(item) {
+                    return false;
+                }
+            }
+        } else {
+            for item in other.iter() {
+                if self.contains(item) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Returns `true` if every element of `self` is contained in `other`.
+    pub fn is_subset<S2: BuildHasher>(&self, other: &IndexSet<T, S2>) -> bool {
+        if self.len() > other.len() {
+            return false;
+        }
+        for item in self.iter() {
+            if !other.contains(item) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Returns `true` if every element of `other` is contained in `self`.
+    pub fn is_superset<S2: BuildHasher>(&self, other: &IndexSet<T, S2>) -> bool {
+        other.is_subset(self)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Iterators
+// ---------------------------------------------------------------------------
+
+/// An iterator over borrowed elements of an [`IndexSet`].
+pub struct Iter<'a, T> {
+    inner: Keys<'a, T, ()>,
+}
+
+impl<'a, T> Iterator for Iter<'a, T> {
+    type Item = &'a T;
+
+    #[inline]
+    fn next(&mut self) -> Option<&'a T> {
+        self.inner.next()
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.inner.size_hint()
+    }
+}
+
+impl<'a, T> DoubleEndedIterator for Iter<'a, T> {
+    #[inline]
+    fn next_back(&mut self) -> Option<&'a T> {
+        self.inner.next_back()
+    }
+}
+
+impl<'a, T> ExactSizeIterator for Iter<'a, T> {
+    #[inline]
+    fn len(&self) -> usize {
+        self.inner.len()
+    }
+}
+
+/// An owning iterator over elements of an [`IndexSet`].
+pub struct IntoIter<T> {
+    inner: IntoKeys<T, ()>,
+}
+
+impl<T> Iterator for IntoIter<T> {
+    type Item = T;
+
+    #[inline]
+    fn next(&mut self) -> Option<T> {
+        self.inner.next()
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.inner.size_hint()
+    }
+}
+
+impl<T> DoubleEndedIterator for IntoIter<T> {
+    #[inline]
+    fn next_back(&mut self) -> Option<T> {
+        self.inner.next_back()
+    }
+}
+
+impl<T> ExactSizeIterator for IntoIter<T> {
+    #[inline]
+    fn len(&self) -> usize {
+        self.inner.len()
+    }
+}
+
+/// A draining iterator over elements removed from an [`IndexSet`].
+pub struct Drain<T> {
+    inner: MapDrain<T, ()>,
+}
+
+impl<T> Iterator for Drain<T> {
+    type Item = T;
+
+    #[inline]
+    fn next(&mut self) -> Option<T> {
+        self.inner.next().map(|(k, _)| k)
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.inner.size_hint()
+    }
+}
+
+impl<T> DoubleEndedIterator for Drain<T> {
+    #[inline]
+    fn next_back(&mut self) -> Option<T> {
+        self.inner.next_back().map(|(k, _)| k)
+    }
+}
+
+impl<T> ExactSizeIterator for Drain<T> {
+    #[inline]
+    fn len(&self) -> usize {
+        self.inner.len()
+    }
+}
+
+/// Lazy iterator producing elements in the difference of two [`IndexSet`]s.
+pub struct Difference<'a, T, S> {
+    iter: Iter<'a, T>,
+    other: &'a IndexSet<T, S>,
+}
+
+impl<'a, T: Hash + Eq, S: BuildHasher> Iterator for Difference<'a, T, S> {
+    type Item = &'a T;
+
+    fn next(&mut self) -> Option<&'a T> {
+        while let Some(item) = self.iter.next() {
+            if !self.other.contains(item) {
+                return Some(item);
+            }
+        }
+        None
+    }
+}
+
+impl<'a, T: Hash + Eq, S: BuildHasher> DoubleEndedIterator for Difference<'a, T, S> {
+    fn next_back(&mut self) -> Option<&'a T> {
+        while let Some(item) = self.iter.next_back() {
+            if !self.other.contains(item) {
+                return Some(item);
+            }
+        }
+        None
+    }
+}
+
+/// Lazy iterator producing elements in the intersection of two [`IndexSet`]s.
+pub struct Intersection<'a, T, S> {
+    iter: Iter<'a, T>,
+    other: &'a IndexSet<T, S>,
+}
+
+impl<'a, T: Hash + Eq, S: BuildHasher> Iterator for Intersection<'a, T, S> {
+    type Item = &'a T;
+
+    fn next(&mut self) -> Option<&'a T> {
+        while let Some(item) = self.iter.next() {
+            if self.other.contains(item) {
+                return Some(item);
+            }
+        }
+        None
+    }
+}
+
+impl<'a, T: Hash + Eq, S: BuildHasher> DoubleEndedIterator for Intersection<'a, T, S> {
+    fn next_back(&mut self) -> Option<&'a T> {
+        while let Some(item) = self.iter.next_back() {
+            if self.other.contains(item) {
+                return Some(item);
+            }
+        }
+        None
+    }
+}
+
+/// Lazy iterator producing elements in the union of two [`IndexSet`]s.
+pub struct Union<'a, T, S> {
+    first: Iter<'a, T>,
+    second: Difference<'a, T, S>,
+}
+
+impl<'a, T: Hash + Eq, S: BuildHasher> Iterator for Union<'a, T, S> {
+    type Item = &'a T;
+
+    fn next(&mut self) -> Option<&'a T> {
+        if let Some(item) = self.first.next() {
+            return Some(item);
+        }
+        self.second.next()
+    }
+}
+
+impl<'a, T: Hash + Eq, S: BuildHasher> DoubleEndedIterator for Union<'a, T, S> {
+    fn next_back(&mut self) -> Option<&'a T> {
+        if let Some(item) = self.second.next_back() {
+            return Some(item);
+        }
+        self.first.next_back()
+    }
+}
+
+/// Lazy iterator producing elements in the symmetric difference of two [`IndexSet`]s.
+pub struct SymmetricDifference<'a, T, S1, S2> {
+    first: Difference<'a, T, S2>,
+    second: Difference<'a, T, S1>,
+}
+
+impl<'a, T: Hash + Eq, S1: BuildHasher, S2: BuildHasher> Iterator
+    for SymmetricDifference<'a, T, S1, S2>
+{
+    type Item = &'a T;
+
+    fn next(&mut self) -> Option<&'a T> {
+        if let Some(item) = self.first.next() {
+            return Some(item);
+        }
+        self.second.next()
+    }
+}
+
+impl<'a, T: Hash + Eq, S1: BuildHasher, S2: BuildHasher> DoubleEndedIterator
+    for SymmetricDifference<'a, T, S1, S2>
+{
+    fn next_back(&mut self) -> Option<&'a T> {
+        if let Some(item) = self.second.next_back() {
+            return Some(item);
+        }
+        self.first.next_back()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Standard trait implementations
+// ---------------------------------------------------------------------------
+
+impl<T: Clone, S: Clone> Clone for IndexSet<T, S> {
+    fn clone(&self) -> IndexSet<T, S> {
+        IndexSet {
+            map: self.map.clone(),
+        }
+    }
+}
+
+impl<T, S: Default> Default for IndexSet<T, S> {
+    fn default() -> IndexSet<T, S> {
+        IndexSet::with_hasher(S::default())
+    }
+}
+
+impl<T: fmt::Debug, S> fmt::Debug for IndexSet<T, S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_set().entries(self.iter()).finish()
+    }
+}
+
+/// Two `IndexSet`s are equal if they contain the same elements, regardless of insertion order.
+impl<T: Hash + Eq, S1: BuildHasher, S2: BuildHasher> PartialEq<IndexSet<T, S2>>
+    for IndexSet<T, S1>
+{
+    fn eq(&self, other: &IndexSet<T, S2>) -> bool {
+        self.map == other.map
+    }
+}
+
+impl<T: Hash + Eq, S: BuildHasher> Eq for IndexSet<T, S> {}
+
+impl<T, S> Index<usize> for IndexSet<T, S> {
+    type Output = T;
+
+    #[track_caller]
+    fn index(&self, index: usize) -> &T {
+        self.get_index(index).expect("IndexSet index out of bounds")
+    }
+}
+
+impl<T: Hash + Eq, S: BuildHasher + Default> FromIterator<T> for IndexSet<T, S> {
+    fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> IndexSet<T, S> {
+        let iter = iter.into_iter();
+        let (low, _) = iter.size_hint();
+        let mut set = IndexSet::with_capacity_and_hasher(low, S::default());
+        for v in iter {
+            set.insert(v);
+        }
+        set
+    }
+}
+
+impl<T: Hash + Eq, S: BuildHasher> Extend<T> for IndexSet<T, S> {
+    fn extend<I: IntoIterator<Item = T>>(&mut self, iter: I) {
+        let iter = iter.into_iter();
+        let (low, _) = iter.size_hint();
+        if low > 0 {
+            self.reserve(low);
+        }
+        for v in iter {
+            self.insert(v);
+        }
+    }
+}
+
+impl<T, S> IntoIterator for IndexSet<T, S> {
+    type Item = T;
+    type IntoIter = IntoIter<T>;
+
+    fn into_iter(self) -> IntoIter<T> {
+        IntoIter {
+            inner: self.map.into_keys(),
+        }
+    }
+}
+
+impl<'a, T, S> IntoIterator for &'a IndexSet<T, S> {
+    type Item = &'a T;
+    type IntoIter = Iter<'a, T>;
+
+    fn into_iter(self) -> Iter<'a, T> {
+        self.iter()
+    }
+}

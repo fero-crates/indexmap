@@ -1,0 +1,455 @@
+//! Core storage backing [`crate::IndexMap`] and [`crate::IndexSet`].
+//!
+//! Entries live contiguously in `entries: Vec<Bucket<K, V>>`, while `indices` is a
+//! power-of-two open-addressing hash index table using linear probing with backward-shift
+//! deletion (no tombstones). Because each bucket caches its 64-bit hash, resizing,
+//! reordering, and deletion never need to re-hash keys.
+
+use std::{cmp::Ordering, mem};
+
+use crate::equivalent::Equivalent;
+
+const EMPTY: usize = usize::MAX;
+const MIN_BUCKETS: usize = 8;
+
+#[derive(Clone, Debug)]
+pub(crate) struct Bucket<K, V> {
+    pub(crate) hash: u64,
+    pub(crate) key: K,
+    pub(crate) value: V,
+}
+
+#[inline]
+fn buckets_for_capacity(cap: usize) -> usize {
+    if cap == 0 {
+        return 0;
+    }
+    // Maintain load factor <= 3/4 (75%).
+    let min_buckets = cap
+        .checked_mul(4)
+        .and_then(|n| n.checked_add(2))
+        .map(|n| n / 3)
+        .expect("indexmap capacity overflow");
+    min_buckets.max(MIN_BUCKETS).next_power_of_two()
+}
+
+#[inline]
+fn max_len_for_buckets(buckets: usize) -> usize {
+    if buckets == 0 { 0 } else { (buckets / 4) * 3 }
+}
+
+#[derive(Clone)]
+pub(crate) struct Core<K, V> {
+    pub(crate) entries: Vec<Bucket<K, V>>,
+    indices: Vec<usize>,
+}
+
+impl<K, V> Core<K, V> {
+    #[inline]
+    pub(crate) fn new() -> Core<K, V> {
+        Core {
+            entries: Vec::new(),
+            indices: Vec::new(),
+        }
+    }
+
+    pub(crate) fn with_capacity(cap: usize) -> Core<K, V> {
+        if cap == 0 {
+            return Core::new();
+        }
+        let buckets = buckets_for_capacity(cap);
+        Core {
+            entries: Vec::with_capacity(cap),
+            indices: vec![EMPTY; buckets],
+        }
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[inline]
+    pub(crate) fn capacity(&self) -> usize {
+        let index_cap = max_len_for_buckets(self.indices.len());
+        let entry_cap = self.entries.capacity();
+        if index_cap < entry_cap {
+            index_cap
+        } else {
+            entry_cap
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+        for slot in self.indices.iter_mut() {
+            *slot = EMPTY;
+        }
+    }
+
+    pub(crate) fn reserve(&mut self, additional: usize) {
+        let needed = self
+            .entries
+            .len()
+            .checked_add(additional)
+            .expect("indexmap capacity overflow");
+        if needed > max_len_for_buckets(self.indices.len()) {
+            let new_buckets = buckets_for_capacity(needed);
+            self.rebuild_indices(new_buckets);
+        }
+        self.entries.reserve(additional);
+    }
+
+    pub(crate) fn shrink_to(&mut self, min_capacity: usize) {
+        let target = self.entries.len().max(min_capacity);
+        let new_buckets = buckets_for_capacity(target);
+        if new_buckets < self.indices.len() {
+            self.rebuild_indices(new_buckets);
+        }
+        self.entries.shrink_to(target);
+    }
+
+    pub(crate) fn truncate(&mut self, len: usize) {
+        if len >= self.entries.len() {
+            return;
+        }
+        while self.entries.len() > len {
+            let _ = self.pop();
+        }
+    }
+
+    /// Rebuilds the hash index table from `self.entries` at the given power-of-two bucket count.
+    pub(crate) fn rebuild_indices(&mut self, new_buckets: usize) {
+        if new_buckets == 0 {
+            self.indices = Vec::new();
+            return;
+        }
+        let mut indices = vec![EMPTY; new_buckets];
+        let mask = new_buckets - 1;
+        for (i, bucket) in self.entries.iter().enumerate() {
+            let mut slot = (bucket.hash as usize) & mask;
+            while indices[slot] != EMPTY {
+                slot = (slot + 1) & mask;
+            }
+            indices[slot] = i;
+        }
+        self.indices = indices;
+    }
+
+    #[inline]
+    fn ensure_capacity_for_one(&mut self) {
+        let next_len = self.entries.len() + 1;
+        if next_len > max_len_for_buckets(self.indices.len()) {
+            let new_buckets = if self.indices.is_empty() {
+                MIN_BUCKETS
+            } else {
+                self.indices
+                    .len()
+                    .checked_mul(2)
+                    .expect("indexmap capacity overflow")
+            };
+            self.rebuild_indices(new_buckets);
+        }
+    }
+
+    /// Finds the entry index matching `(hash, key)` via `Equivalent`.
+    #[inline]
+    pub(crate) fn get_index_of<Q: ?Sized + Equivalent<K>>(
+        &self,
+        hash: u64,
+        key: &Q,
+    ) -> Option<usize> {
+        let len = self.indices.len();
+        if len == 0 {
+            return None;
+        }
+        let mask = len - 1;
+        let mut slot = (hash as usize) & mask;
+        loop {
+            let idx = self.indices[slot];
+            if idx == EMPTY {
+                return None;
+            }
+            let bucket = &self.entries[idx];
+            if bucket.hash == hash && key.equivalent(&bucket.key) {
+                return Some(idx);
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    /// Finds the table slot storing `entry_idx` using its cached `hash`.
+    #[inline]
+    fn find_slot_by_index(&self, hash: u64, entry_idx: usize) -> usize {
+        let mask = self.indices.len() - 1;
+        let mut slot = (hash as usize) & mask;
+        loop {
+            let idx = self.indices[slot];
+            if idx == entry_idx {
+                return slot;
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    /// Removes the entry at table `slot` using backward-shift deletion (preserving probe chains).
+    fn erase_slot(&mut self, slot: usize) {
+        let mask = self.indices.len() - 1;
+        let mut hole = slot;
+        let mut cur = (hole + 1) & mask;
+        loop {
+            let idx = self.indices[cur];
+            if idx == EMPTY {
+                self.indices[hole] = EMPTY;
+                break;
+            }
+            let home = (self.entries[idx].hash as usize) & mask;
+            let dist_cur = cur.wrapping_sub(home) & mask;
+            let dist_hole = hole.wrapping_sub(home) & mask;
+            if dist_hole < dist_cur {
+                self.indices[hole] = idx;
+                hole = cur;
+            }
+            cur = (cur + 1) & mask;
+        }
+    }
+
+    /// Inserts a brand-new `(hash, key, value)` at the end of `entries`.
+    /// Caller must ensure no equivalent key is currently present.
+    pub(crate) fn push_entry(&mut self, hash: u64, key: K, value: V) -> usize {
+        self.ensure_capacity_for_one();
+        let entry_idx = self.entries.len();
+        self.entries.push(Bucket { hash, key, value });
+        let mask = self.indices.len() - 1;
+        let mut slot = (hash as usize) & mask;
+        while self.indices[slot] != EMPTY {
+            slot = (slot + 1) & mask;
+        }
+        self.indices[slot] = entry_idx;
+        entry_idx
+    }
+
+    /// Inserts `(hash, key, value)`, replacing the value if an equivalent key already exists.
+    pub(crate) fn insert_full(&mut self, hash: u64, key: K, value: V) -> (usize, Option<V>)
+    where
+        K: Eq,
+    {
+        if let Some(idx) = self.get_index_of(hash, &key) {
+            let old = mem::replace(&mut self.entries[idx].value, value);
+            return (idx, Some(old));
+        }
+        let idx = self.push_entry(hash, key, value);
+        (idx, None)
+    }
+
+    /// Inserts `(hash, key, value)` at position `index`, shifting subsequent entries right.
+    /// If an equivalent key already exists, updates its value and moves it to `index`.
+    pub(crate) fn shift_insert(&mut self, index: usize, hash: u64, key: K, value: V) -> Option<V>
+    where
+        K: Eq,
+    {
+        if let Some(existing) = self.get_index_of(hash, &key) {
+            let old = mem::replace(&mut self.entries[existing].value, value);
+            let target = index.min(self.entries.len() - 1);
+            self.move_index(existing, target);
+            return Some(old);
+        }
+        let end = self.push_entry(hash, key, value);
+        if index < end {
+            self.move_index(end, index);
+        }
+        None
+    }
+
+    /// Inserts `(hash, key, value)` before `index`, returning `(final_index, old_value)`.
+    pub(crate) fn insert_before(
+        &mut self,
+        index: usize,
+        hash: u64,
+        key: K,
+        value: V,
+    ) -> (usize, Option<V>)
+    where
+        K: Eq,
+    {
+        if let Some(existing) = self.get_index_of(hash, &key) {
+            let old = mem::replace(&mut self.entries[existing].value, value);
+            let target = if existing < index {
+                index.saturating_sub(1).min(self.entries.len() - 1)
+            } else {
+                index.min(self.entries.len() - 1)
+            };
+            self.move_index(existing, target);
+            return (target, Some(old));
+        }
+        let end = self.push_entry(hash, key, value);
+        let target = index.min(end);
+        if target < end {
+            self.move_index(end, target);
+        }
+        (target, None)
+    }
+
+    /// Removes and returns the entry at `index` in O(1) by swapping it with the last entry.
+    pub(crate) fn swap_remove_index(&mut self, index: usize) -> Option<(K, V)> {
+        if index >= self.entries.len() {
+            return None;
+        }
+        let last_idx = self.entries.len() - 1;
+        let removed_hash = self.entries[index].hash;
+        let slot = self.find_slot_by_index(removed_hash, index);
+        self.erase_slot(slot);
+
+        let removed = self.entries.swap_remove(index);
+        if index < last_idx {
+            // The entry formerly at `last_idx` now lives at `index`.
+            let moved_hash = self.entries[index].hash;
+            let moved_slot = self.find_slot_by_index(moved_hash, last_idx);
+            self.indices[moved_slot] = index;
+        }
+        Some((removed.key, removed.value))
+    }
+
+    /// Removes and returns the entry at `index`, shifting all subsequent entries left.
+    pub(crate) fn shift_remove_index(&mut self, index: usize) -> Option<(K, V)> {
+        if index >= self.entries.len() {
+            return None;
+        }
+        let removed_hash = self.entries[index].hash;
+        let slot = self.find_slot_by_index(removed_hash, index);
+        self.erase_slot(slot);
+
+        let removed = self.entries.remove(index);
+        // Every entry originally at `j > index` moved to `j - 1`.
+        for i in index..self.entries.len() {
+            let h = self.entries[i].hash;
+            let s = self.find_slot_by_index(h, i + 1);
+            self.indices[s] = i;
+        }
+        Some((removed.key, removed.value))
+    }
+
+    /// Removes and returns the last entry in O(1).
+    pub(crate) fn pop(&mut self) -> Option<(K, V)> {
+        if self.entries.is_empty() {
+            return None;
+        }
+        let last_idx = self.entries.len() - 1;
+        self.swap_remove_index(last_idx)
+    }
+
+    /// Swaps the positions of entries `a` and `b` in O(1).
+    pub(crate) fn swap_indices(&mut self, a: usize, b: usize) {
+        assert!(a < self.entries.len(), "index `a` out of bounds");
+        assert!(b < self.entries.len(), "index `b` out of bounds");
+        if a == b {
+            return;
+        }
+        let slot_a = self.find_slot_by_index(self.entries[a].hash, a);
+        let slot_b = self.find_slot_by_index(self.entries[b].hash, b);
+        self.entries.swap(a, b);
+        self.indices[slot_a] = b;
+        self.indices[slot_b] = a;
+    }
+
+    /// Moves the entry at `from` to `to`, shifting intervening entries while preserving their
+    /// relative order.
+    pub(crate) fn move_index(&mut self, from: usize, to: usize) {
+        assert!(from < self.entries.len(), "index `from` out of bounds");
+        assert!(to < self.entries.len(), "index `to` out of bounds");
+        if from == to {
+            return;
+        }
+        if from < to {
+            let moved = self.entries.remove(from);
+            self.entries.insert(to, moved);
+        } else {
+            let moved = self.entries.remove(from);
+            self.entries.insert(to, moved);
+        }
+        let buckets = self.indices.len();
+        self.rebuild_indices(buckets);
+    }
+
+    /// Reverses the order of all entries in place.
+    pub(crate) fn reverse(&mut self) {
+        self.entries.reverse();
+        let buckets = self.indices.len();
+        self.rebuild_indices(buckets);
+    }
+
+    /// Retains only entries matching `keep`, preserving the order of remaining entries.
+    pub(crate) fn retain<F: FnMut(&K, &mut V) -> bool>(&mut self, mut keep: F) {
+        let mut write = 0usize;
+        let len = self.entries.len();
+        let mut removed_any = false;
+        let mut read = 0usize;
+        while read < len {
+            let keep_entry = {
+                let bucket = &mut self.entries[read];
+                keep(&bucket.key, &mut bucket.value)
+            };
+            if keep_entry {
+                if write != read {
+                    self.entries.swap(write, read);
+                }
+                write += 1;
+            } else {
+                removed_any = true;
+            }
+            read += 1;
+        }
+        if removed_any {
+            self.entries.truncate(write);
+            let buckets = self.indices.len();
+            self.rebuild_indices(buckets);
+        }
+    }
+
+    /// Sorts entries using a stable comparator and rebuilds the hash index.
+    pub(crate) fn sort_by<F: FnMut(&K, &V, &K, &V) -> Ordering>(&mut self, mut cmp: F) {
+        self.entries
+            .sort_by(|a, b| cmp(&a.key, &a.value, &b.key, &b.value));
+        let buckets = self.indices.len();
+        self.rebuild_indices(buckets);
+    }
+
+    /// Sorts entries using an unstable comparator and rebuilds the hash index.
+    pub(crate) fn sort_unstable_by<F: FnMut(&K, &V, &K, &V) -> Ordering>(&mut self, mut cmp: F) {
+        self.entries
+            .sort_unstable_by(|a, b| cmp(&a.key, &a.value, &b.key, &b.value));
+        let buckets = self.indices.len();
+        self.rebuild_indices(buckets);
+    }
+
+    /// Replaces `self.entries` with an empty Vec and clears the hash index, returning the drained
+    /// buckets in order.
+    pub(crate) fn take_entries(&mut self) -> Vec<Bucket<K, V>> {
+        for slot in self.indices.iter_mut() {
+            *slot = EMPTY;
+        }
+        mem::take(&mut self.entries)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bucket_sizing_respects_load_factor() {
+        assert_eq!(buckets_for_capacity(0), 0);
+        assert_eq!(max_len_for_buckets(0), 0);
+        for cap in [1usize, 5, 6, 7, 12, 13, 100, 1000] {
+            let b = buckets_for_capacity(cap);
+            assert!(b.is_power_of_two());
+            assert!(b >= MIN_BUCKETS);
+            assert!(max_len_for_buckets(b) >= cap);
+        }
+    }
+}

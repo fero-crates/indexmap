@@ -1,0 +1,117 @@
+//! A hash table with consistent order and fast iteration.
+//!
+//! [`IndexMap`] is a hash map where the iteration order of key-value pairs is independent of the
+//! hash values of the keys. Entries are stored contiguously in a `Vec`, giving:
+//!
+//! - **Consistent insertion order** preserved across lookups, overwrites, and growth.
+//! - **O(1) average lookup, insertion, and swap-removal**, plus order-preserving `shift_remove`.
+//! - **O(1) indexing by position** (`get_index`, `first`, `last`, `map[0]`) as well as key lookup
+//!   (`get`, `map["key"]`).
+//! - **Fast cache-friendly iteration** over contiguous entries, supporting double-ended and
+//!   exact-size iterators.
+//! - **Zero default dependencies** and 100% safe Fero code.
+//!
+//! [`IndexSet`] provides the corresponding insertion-ordered hash set with set algebra iterators
+//! (`union`, `intersection`, `difference`, `symmetric_difference`).
+//!
+//! # Quick Start
+//!
+//! ```fero
+//! use indexmap::{IndexMap, IndexSet, indexmap, indexset};
+//!
+//! let mut scores = indexmap! {
+//!     "alice" => 10,
+//!     "bob" => 20,
+//!     "carol" => 15,
+//! };
+//!
+//! // Updating an existing key keeps its original position.
+//! scores.insert("bob", 25);
+//!
+//! // Iterate in insertion order or access directly by index.
+//! let names: Vec<&str> = scores.keys().copied().collect();
+//! assert_eq!(names, vec!["alice", "bob", "carol"]);
+//! assert_eq!(scores.get_index(1), Some((&"bob", &25)));
+//! assert_eq!(scores["carol"], 15);
+//!
+//! // Ordered set operations preserve order.
+//! let a = indexset! { "x", "y", "z" };
+//! let b = indexset! { "y", "w" };
+//! let diff: Vec<&str> = a.difference(&b).copied().collect();
+//! assert_eq!(diff, vec!["x", "z"]);
+//! ```
+//!
+//! # Features
+//!
+//! - `serde` *(optional)*: Implements `serde::Serialize` and `serde::Deserialize` for [`IndexMap`]
+//!   (serialized as a map in insertion order) and [`IndexSet`] (serialized as a sequence in
+//!   insertion order).
+
+#![deny(missing_docs)]
+
+mod core;
+mod equivalent;
+pub mod map;
+#[cfg(feature = "serde")]
+mod serde_impl;
+pub mod set;
+
+pub use equivalent::Equivalent;
+pub use map::IndexMap;
+pub use set::IndexSet;
+
+/// Creates an [`IndexMap`] from a list of `key => value` pairs.
+///
+/// Entries are inserted in the exact order listed.
+///
+/// # Examples
+///
+/// ```fero
+/// use indexmap::indexmap;
+///
+/// let map = indexmap! {
+///     "a" => 1,
+///     "b" => 2,
+/// };
+/// assert_eq!(map.len(), 2);
+/// assert_eq!(map.get_index(0), Some((&"a", &1)));
+/// assert_eq!(map.get_index(1), Some((&"b", &2)));
+/// ```
+pub macro_rules! indexmap {
+    () => {
+        $crate::IndexMap::new()
+    };
+    ($($key:expr => $value:expr),+ $(,)?) => {{
+        let mut __map = $crate::IndexMap::new();
+        $(
+            __map.insert($key, $value);
+        )+
+        __map
+    }};
+}
+
+/// Creates an [`IndexSet`] from a list of values.
+///
+/// Values are inserted in the exact order listed.
+///
+/// # Examples
+///
+/// ```fero
+/// use indexmap::indexset;
+///
+/// let set = indexset! { "first", "second", "third" };
+/// assert_eq!(set.len(), 3);
+/// assert_eq!(set.get_index(1), Some(&"second"));
+/// ```
+pub macro_rules! indexset {
+    () => {
+        $crate::IndexSet::new()
+    };
+    ($($value:expr),+ $(,)?) => {{
+        let mut __set = $crate::IndexSet::new();
+        $(
+            __set.insert($value);
+        )+
+        __set
+    }};
+}

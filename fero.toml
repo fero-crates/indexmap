@@ -1,0 +1,22 @@
+[package]
+name = "indexmap"
+version = "0.1.0"
+description = "A hash table with consistent order and fast iteration"
+license = "MIT"
+repository = "https://github.com/fero-crates/indexmap"
+authors = ["Fero Contributors"]
+categories = ["data-structures"]
+keywords = ["indexmap", "hashmap", "hashset", "ordered", "map"]
+
+[dependencies]
+serde = { version = "0.1.6", optional = true }
+
+[dev-dependencies]
+json = "0.1"
+
+[features]
+default = []
+serde = ["dep:serde"]
+
+[doc]
+all-features = true

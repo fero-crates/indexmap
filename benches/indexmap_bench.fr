@@ -1,0 +1,46 @@
+use std::bench::{Bencher, black_box};
+
+use indexmap::IndexMap;
+
+#[bench]
+fn bench_insert_1000(b: &mut Bencher) {
+    b.iter(|| {
+        let mut map: IndexMap<u32, u32> = IndexMap::with_capacity(1000);
+        for i in 0..1000u32 {
+            map.insert(black_box(i), i);
+        }
+        black_box(map.len())
+    });
+}
+
+#[bench]
+fn bench_lookup_1000(b: &mut Bencher) {
+    let mut map: IndexMap<u32, u32> = IndexMap::with_capacity(1000);
+    for i in 0..1000u32 {
+        map.insert(i, i * 3);
+    }
+    b.iter(|| {
+        let mut sum = 0u64;
+        for i in 0..1000u32 {
+            if let Some(v) = map.get(black_box(&i)) {
+                sum += *v as u64;
+            }
+        }
+        black_box(sum)
+    });
+}
+
+#[bench]
+fn bench_iter_1000(b: &mut Bencher) {
+    let mut map: IndexMap<u32, u32> = IndexMap::with_capacity(1000);
+    for i in 0..1000u32 {
+        map.insert(i, i);
+    }
+    b.iter(|| {
+        let mut sum = 0u64;
+        for (k, v) in map.iter() {
+            sum += (*k + *v) as u64;
+        }
+        black_box(sum)
+    });
+}

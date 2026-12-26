@@ -1,0 +1,28 @@
+//! Demonstrates using `IndexMap` and `IndexSet` to maintain deterministic section ordering
+//! when merging configuration defaults with user overrides.
+
+use indexmap::{IndexMap, indexmap, indexset};
+
+fn main() {
+    let mut config: IndexMap<&str, &str> = indexmap! {
+        "host" => "127.0.0.1",
+        "port" => "8080",
+        "log_level" => "info",
+        "workers" => "4",
+    };
+
+    // Overriding an existing key keeps its original slot; new keys append at the end.
+    config.insert("port", "9090");
+    config.insert("tls", "enabled");
+
+    println!("Merged config (insertion order):");
+    for (idx, (k, v)) in config.iter().enumerate() {
+        println!("  [{idx}] {k} = {v}");
+    }
+
+    // Track enabled plugins in declaration order without duplicates.
+    let base_plugins = indexset! { "auth", "metrics", "tracing" };
+    let extra_plugins = indexset! { "metrics", "compression", "cors" };
+    let enabled: Vec<&str> = base_plugins.union(&extra_plugins).copied().collect();
+    println!("Enabled plugins: {:?}", enabled);
+}

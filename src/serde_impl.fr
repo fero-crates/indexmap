@@ -1,0 +1,118 @@
+//! `serde` integration for [`IndexMap`] and [`IndexSet`].
+
+use std::{
+    fmt,
+    hash::{BuildHasher, Hash},
+    marker::PhantomData,
+};
+
+use serde::{
+    Deserialize, Deserializer, Serialize, Serializer,
+    de::{MapAccess, SeqAccess, Visitor},
+    ser::{SerializeMap, SerializeSeq},
+};
+
+use crate::{IndexMap, IndexSet};
+
+impl<K, V, S> Serialize for IndexMap<K, V, S>
+where
+    K: Serialize,
+    V: Serialize,
+{
+    fn serialize<Ser: Serializer>(&self, serializer: Ser) -> Result<Ser::Ok, Ser::Error> {
+        let mut map = serializer.serialize_map(Some(self.len()))?;
+        for (k, v) in self.iter() {
+            map.serialize_entry(k, v)?;
+        }
+        map.end()
+    }
+}
+
+struct IndexMapVisitor<K, V, S> {
+    _marker: PhantomData<(K, V, S)>,
+}
+
+impl<'de, K, V, S> Visitor<'de> for IndexMapVisitor<K, V, S>
+where
+    K: Deserialize<'de> + Hash + Eq,
+    V: Deserialize<'de>,
+    S: BuildHasher + Default,
+{
+    type Value = IndexMap<K, V, S>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a map")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> Result<IndexMap<K, V, S>, A::Error> {
+        let cap = access.size_hint().unwrap_or(0).min(4096);
+        let mut map = IndexMap::with_capacity_and_hasher(cap, S::default());
+        while let Some((k, v)) = access.next_entry()? {
+            map.insert(k, v);
+        }
+        Ok(map)
+    }
+}
+
+impl<'de, K, V, S> Deserialize<'de> for IndexMap<K, V, S>
+where
+    K: Deserialize<'de> + Hash + Eq,
+    V: Deserialize<'de>,
+    S: BuildHasher + Default,
+{
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<IndexMap<K, V, S>, D::Error> {
+        deserializer.deserialize_map(IndexMapVisitor {
+            _marker: PhantomData,
+        })
+    }
+}
+
+impl<T, S> Serialize for IndexSet<T, S>
+where
+    T: Serialize,
+{
+    fn serialize<Ser: Serializer>(&self, serializer: Ser) -> Result<Ser::Ok, Ser::Error> {
+        let mut seq = serializer.serialize_seq(Some(self.len()))?;
+        for v in self.iter() {
+            seq.serialize_element(v)?;
+        }
+        seq.end()
+    }
+}
+
+struct IndexSetVisitor<T, S> {
+    _marker: PhantomData<(T, S)>,
+}
+
+impl<'de, T, S> Visitor<'de> for IndexSetVisitor<T, S>
+where
+    T: Deserialize<'de> + Hash + Eq,
+    S: BuildHasher + Default,
+{
+    type Value = IndexSet<T, S>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a sequence")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut access: A) -> Result<IndexSet<T, S>, A::Error> {
+        let cap = access.size_hint().unwrap_or(0).min(4096);
+        let mut set = IndexSet::with_capacity_and_hasher(cap, S::default());
+        while let Some(v) = access.next_element()? {
+            set.insert(v);
+        }
+        Ok(set)
+    }
+}
+
+impl<'de, T, S> Deserialize<'de> for IndexSet<T, S>
+where
+    T: Deserialize<'de> + Hash + Eq,
+    S: BuildHasher + Default,
+{
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<IndexSet<T, S>, D::Error> {
+        deserializer.deserialize_seq(IndexSetVisitor {
+            _marker: PhantomData,
+        })
+    }
+}

@@ -1,0 +1,28 @@
+//! Key equivalence trait for flexible lookups without allocation.
+
+use std::borrow::Borrow;
+
+/// Key equivalence trait.
+///
+/// This trait allows hash table lookups to be customized beyond `std::borrow::Borrow`. Any type
+/// `Q` where `K: Borrow<Q>` and `Q: Eq` automatically implements `Equivalent<K>`, so lookups such
+/// as `map.get("key")` on an `IndexMap<String, V>` work out of the box.
+///
+/// Custom implementations allow comparing borrowed composite keys (such as `(&str, u32)`) against
+/// owned tuple keys (`(String, u32)`) without cloning.
+///
+/// # Contract
+///
+/// Implementations must agree with `Hash`: if `q.equivalent(k)` returns `true`, then `q` and `k`
+/// must produce identical hashes under any `std::hash::Hasher`.
+pub trait Equivalent<K: ?Sized> {
+    /// Returns `true` if `self` is equivalent to `key`.
+    fn equivalent(&self, key: &K) -> bool;
+}
+
+impl<Q: ?Sized + Eq, K: ?Sized + Borrow<Q>> Equivalent<K> for Q {
+    #[inline]
+    fn equivalent(&self, key: &K) -> bool {
+        *self == *key.borrow()
+    }
+}
