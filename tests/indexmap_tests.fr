@@ -371,6 +371,174 @@ fn indexset_operations_and_algebra() {
     assert!(nums.is_empty());
 }
 
+#[test]
+fn drain_preserves_capacity_and_split_off_append() {
+    let mut map: IndexMap<u32, u32> = IndexMap::with_capacity(64);
+    for i in 0..32u32 {
+        map.insert(i, i * 2);
+    }
+    let cap_before = map.capacity();
+    assert!(cap_before >= 64);
+
+    let drained: Vec<(u32, u32)> = map.drain().collect();
+    assert_eq!(drained.len(), 32);
+    assert!(map.is_empty());
+    assert!(map.capacity() >= cap_before);
+
+    // Refill, split_off, and append.
+    for (k, v) in drained {
+        map.insert(k, v);
+    }
+    let mut right = map.split_off(10);
+    assert_eq!(map.len(), 10);
+    assert_eq!(right.len(), 22);
+    assert_eq!(map.get(&9), Some(&18));
+    assert_eq!(map.get(&10), None);
+    assert_eq!(right.get(&10), Some(&20));
+    assert_eq!(right.get_index(0), Some((&10, &20)));
+
+    map.append(&mut right);
+    assert!(right.is_empty());
+    assert_eq!(map.len(), 32);
+    assert_eq!(map.get_index(31), Some((&31, &62)));
+}
+
+#[test]
+fn entries_from_array_set_ops_and_iterator_traits() {
+    let mut map = IndexMap::from([("a", 1), ("b", 2), ("c", 3)]);
+    assert!(map.capacity() >= 3);
+
+    // first_entry / last_entry + Debug on Entry/OccupiedEntry/VacantEntry
+    let first_dbg = format!("{:?}", map.first_entry().unwrap());
+    assert!(first_dbg.contains("OccupiedEntry"));
+    assert_eq!(map.first_entry().unwrap().insert(10), 1);
+    assert_eq!(map.last_entry().unwrap().swap_remove(), 3);
+    assert_eq!(map.keys().copied().collect::<Vec<&str>>(), vec!["a", "b"]);
+
+    let vacant_dbg = format!("{:?}", map.entry("missing"));
+    assert!(vacant_dbg.contains("VacantEntry"));
+
+    // Clone and Debug on borrowed iterators.
+    let it = map.iter();
+    let it2 = it.clone();
+    assert_eq!(format!("{:?}", it), format!("{:?}", it2));
+    assert_eq!(map.keys().clone().count(), 2);
+    assert_eq!(map.values().clone().count(), 2);
+
+    // IndexSet From<[T; N]>, insert_before, replace_full, split_off, append, bitwise ops.
+    let mut s1 = IndexSet::from(["a", "b", "c"]);
+    let s2 = IndexSet::from(["b", "c", "d"]);
+
+    assert_eq!((&s1 | &s2).iter().copied().collect::<Vec<&str>>(), vec!["a", "b", "c", "d"]);
+    assert_eq!((&s1 & &s2).iter().copied().collect::<Vec<&str>>(), vec!["b", "c"]);
+    assert_eq!((&s1 - &s2).iter().copied().collect::<Vec<&str>>(), vec!["a"]);
+    assert_eq!((&s1 ^ &s2).iter().copied().collect::<Vec<&str>>(), vec!["a", "d"]);
+
+    assert_eq!(s1.difference(&s2).size_hint().1, Some(3));
+    assert_eq!(s1.intersection(&s2).size_hint().1, Some(3));
+    assert_eq!(s1.union(&s2).clone().count(), 4);
+    assert_eq!(s1.symmetric_difference(&s2).clone().count(), 2);
+
+    assert_eq!(s1.insert_before(1, "x"), (1, true));
+    assert_eq!(s1.replace_full("b"), (2, Some("b")));
+    assert_eq!(s1.replace_full("z"), (4, None));
+    let mut tail = s1.split_off(2);
+    assert_eq!(s1.iter().copied().collect::<Vec<&str>>(), vec!["a", "x"]);
+    assert_eq!(tail.iter().copied().collect::<Vec<&str>>(), vec!["b", "c", "z"]);
+    s1.append(&mut tail);
+    assert!(tail.is_empty());
+    assert_eq!(s1.len(), 5);
+}
+
+#[test]
+fn move_index_both_directions_under_collisions() {
+    let mut map: IndexMap<u32, u32, CollidingBuildHasher> =
+        IndexMap::with_hasher(CollidingBuildHasher { mask: 0b11 });
+    for i in 0..20u32 {
+        map.insert(i, i * 10);
+    }
+
+    // Move forward and backward repeatedly.
+    map.move_index(2, 17);
+    map.move_index(18, 1);
+    map.move_index(0, 19);
+    map.move_index(19, 0);
+
+    for (pos, (k, v)) in map.iter().enumerate() {
+        assert_eq!(map.get_index_of(k), Some(pos));
+        assert_eq!(map.get(k), Some(v));
+        assert_eq!(*v, *k * 10);
+    }
+}
+
+#[test]
+fn panic_safety_in_retain_sort_and_shift_insert_bounds() {
+    // 1. retain() panic safety: index table must remain consistent after panic.
+    let mut map = indexmap! {
+        "a" => 1,
+        "b" => 2,
+        "c" => 3,
+        "d" => 4,
+        "e" => 5,
+    };
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        map.retain(|k, _| {
+            if *k == "a" {
+                return false;
+            }
+            if *k == "c" {
+                panic!("boom in retain");
+            }
+            true
+        });
+    }));
+    assert!(res.is_err());
+    // "a" was removed; "b" and unvisited "c", "d", "e" remain with valid hash indices.
+    assert_eq!(map.keys().copied().collect::<Vec<&str>>(), vec!["b", "c", "d", "e"]);
+    for (pos, (k, v)) in map.iter().enumerate() {
+        assert_eq!(map.get_index_of(k), Some(pos));
+        assert_eq!(map.get(k), Some(v));
+    }
+    assert_eq!(map.get("a"), None);
+
+    // 2. sort_by() panic safety: index table must match entries after panic.
+    let mut smap = indexmap! {
+        "d" => 4,
+        "a" => 1,
+        "c" => 3,
+        "b" => 2,
+    };
+    let mut calls = 0usize;
+    let res2 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        smap.sort_by(|k1, _, k2, _| {
+            calls += 1;
+            if calls == 2 {
+                panic!("boom in sort_by");
+            }
+            k1.cmp(k2)
+        });
+    }));
+    assert!(res2.is_err());
+    assert_eq!(smap.len(), 4);
+    for (pos, (k, v)) in smap.iter().enumerate() {
+        assert_eq!(smap.get_index_of(k), Some(pos));
+        assert_eq!(smap.get(k), Some(v));
+    }
+
+    // 3. shift_insert panics on index == len for an existing key.
+    let mut m3 = indexmap! { "x" => 1, "y" => 2 };
+    let res3 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        m3.shift_insert(2, "x", 99);
+    }));
+    assert!(res3.is_err());
+    assert_eq!(m3.get("x"), Some(&1));
+
+    // insert_before at index == len moves existing key to the end.
+    assert_eq!(m3.insert_before(2, "x", 99), (1, Some(1)));
+    assert_eq!(m3.keys().copied().collect::<Vec<&str>>(), vec!["y", "x"]);
+    assert_eq!(m3["x"], 99);
+}
+
 #[cfg(feature = "serde")]
 #[test]
 fn serde_json_roundtrip_preserves_order() {

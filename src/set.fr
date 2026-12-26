@@ -3,9 +3,9 @@
 use std::{
     cmp::Ordering,
     fmt,
-    hash::{BuildHasher, Hash, RandomState},
+    hash::{BuildHasher, Hash, Hasher, RandomState},
     iter::{DoubleEndedIterator, ExactSizeIterator, Extend, FromIterator, IntoIterator, Iterator},
-    ops::Index,
+    ops::{BitAnd, BitOr, BitXor, Index, Sub},
 };
 
 use crate::{
@@ -163,10 +163,28 @@ impl<T, S> IndexSet<T, S> {
         self.map.retain(|k, _| keep(k));
     }
 
-    /// Clears the set and returns all elements as a draining iterator in insertion order.
-    pub fn drain(&mut self) -> Drain<T> {
+    /// Clears the set and returns all elements as a draining iterator in insertion order,
+    /// keeping allocated capacity for reuse.
+    pub fn drain(&mut self) -> Drain<'_, T> {
         Drain {
             inner: self.map.drain(),
+        }
+    }
+
+    /// Splits the set into two at positional index `at`.
+    ///
+    /// Returns a newly allocated set containing the elements in `[at, len)`. After the call,
+    /// `self` contains the elements in `[0, at)`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `at > self.len()`.
+    pub fn split_off(&mut self, at: usize) -> IndexSet<T, S>
+    where
+        S: Clone,
+    {
+        IndexSet {
+            map: self.map.split_off(at),
         }
     }
 
@@ -264,9 +282,24 @@ impl<T: Hash + Eq, S: BuildHasher> IndexSet<T, S> {
     ///
     /// # Panics
     ///
-    /// Panics if `index > self.len()`.
+    /// Panics if `index > self.len()`, or if `value` already exists and `index == self.len()`.
     pub fn shift_insert(&mut self, index: usize, value: T) -> bool {
         self.map.shift_insert(index, value, ()).is_none()
+    }
+
+    /// Inserts `value` before positional `index`, returning `(final_index, newly_inserted)`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `index > self.len()`.
+    pub fn insert_before(&mut self, index: usize, value: T) -> (usize, bool) {
+        let (idx, old) = self.map.insert_before(index, value, ());
+        (idx, old.is_none())
+    }
+
+    /// Moves all elements from `other` into `self`, leaving `other` empty.
+    pub fn append<S2>(&mut self, other: &mut IndexSet<T, S2>) {
+        self.map.append(&mut other.map);
     }
 
     /// Adds `value` to the set, replacing and returning any existing equivalent element in place.
@@ -277,12 +310,10 @@ impl<T: Hash + Eq, S: BuildHasher> IndexSet<T, S> {
     /// Adds `value` to the set, replacing any existing equivalent element and returning
     /// `(index, previous_element)`.
     pub fn replace_full(&mut self, value: T) -> (usize, Option<T>) {
-        if let Some(idx) = self.get_index_of(&value) {
-            let old = std::mem::replace(&mut self.map.core.entries[idx].key, value);
-            return (idx, Some(old));
-        }
-        let (idx, _) = self.map.insert_full(value, ());
-        (idx, None)
+        let mut hasher = self.map.hasher().build_hasher();
+        value.hash(&mut hasher);
+        let hash = hasher.finish();
+        self.map.core.replace_key_full(hash, value, ())
     }
 
     /// Removes `value` in O(1) by swapping with the last element, returning `true` if present.
@@ -400,6 +431,21 @@ pub struct Iter<'a, T> {
     inner: Keys<'a, T, ()>,
 }
 
+impl<'a, T> Clone for Iter<'a, T> {
+    #[inline]
+    fn clone(&self) -> Iter<'a, T> {
+        Iter {
+            inner: self.inner.clone(),
+        }
+    }
+}
+
+impl<'a, T: fmt::Debug> fmt::Debug for Iter<'a, T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.clone()).finish()
+    }
+}
+
 impl<'a, T> Iterator for Iter<'a, T> {
     type Item = &'a T;
 
@@ -462,11 +508,11 @@ impl<T> ExactSizeIterator for IntoIter<T> {
 }
 
 /// A draining iterator over elements removed from an [`IndexSet`].
-pub struct Drain<T> {
-    inner: MapDrain<T, ()>,
+pub struct Drain<'a, T> {
+    inner: MapDrain<'a, T, ()>,
 }
 
-impl<T> Iterator for Drain<T> {
+impl<'a, T> Iterator for Drain<'a, T> {
     type Item = T;
 
     #[inline]
@@ -480,14 +526,14 @@ impl<T> Iterator for Drain<T> {
     }
 }
 
-impl<T> DoubleEndedIterator for Drain<T> {
+impl<'a, T> DoubleEndedIterator for Drain<'a, T> {
     #[inline]
     fn next_back(&mut self) -> Option<T> {
         self.inner.next_back().map(|(k, _)| k)
     }
 }
 
-impl<T> ExactSizeIterator for Drain<T> {
+impl<'a, T> ExactSizeIterator for Drain<'a, T> {
     #[inline]
     fn len(&self) -> usize {
         self.inner.len()
@@ -500,6 +546,22 @@ pub struct Difference<'a, T, S> {
     other: &'a IndexSet<T, S>,
 }
 
+impl<'a, T, S> Clone for Difference<'a, T, S> {
+    #[inline]
+    fn clone(&self) -> Difference<'a, T, S> {
+        Difference {
+            iter: self.iter.clone(),
+            other: self.other,
+        }
+    }
+}
+
+impl<'a, T: fmt::Debug + Hash + Eq, S: BuildHasher> fmt::Debug for Difference<'a, T, S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.clone()).finish()
+    }
+}
+
 impl<'a, T: Hash + Eq, S: BuildHasher> Iterator for Difference<'a, T, S> {
     type Item = &'a T;
 
@@ -510,6 +572,12 @@ impl<'a, T: Hash + Eq, S: BuildHasher> Iterator for Difference<'a, T, S> {
             }
         }
         None
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.iter.len();
+        (len.saturating_sub(self.other.len()), Some(len))
     }
 }
 
@@ -530,6 +598,22 @@ pub struct Intersection<'a, T, S> {
     other: &'a IndexSet<T, S>,
 }
 
+impl<'a, T, S> Clone for Intersection<'a, T, S> {
+    #[inline]
+    fn clone(&self) -> Intersection<'a, T, S> {
+        Intersection {
+            iter: self.iter.clone(),
+            other: self.other,
+        }
+    }
+}
+
+impl<'a, T: fmt::Debug + Hash + Eq, S: BuildHasher> fmt::Debug for Intersection<'a, T, S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.clone()).finish()
+    }
+}
+
 impl<'a, T: Hash + Eq, S: BuildHasher> Iterator for Intersection<'a, T, S> {
     type Item = &'a T;
 
@@ -540,6 +624,11 @@ impl<'a, T: Hash + Eq, S: BuildHasher> Iterator for Intersection<'a, T, S> {
             }
         }
         None
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (0, Some(self.iter.len().min(self.other.len())))
     }
 }
 
@@ -560,6 +649,22 @@ pub struct Union<'a, T, S> {
     second: Difference<'a, T, S>,
 }
 
+impl<'a, T, S> Clone for Union<'a, T, S> {
+    #[inline]
+    fn clone(&self) -> Union<'a, T, S> {
+        Union {
+            first: self.first.clone(),
+            second: self.second.clone(),
+        }
+    }
+}
+
+impl<'a, T: fmt::Debug + Hash + Eq, S: BuildHasher> fmt::Debug for Union<'a, T, S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.clone()).finish()
+    }
+}
+
 impl<'a, T: Hash + Eq, S: BuildHasher> Iterator for Union<'a, T, S> {
     type Item = &'a T;
 
@@ -568,6 +673,15 @@ impl<'a, T: Hash + Eq, S: BuildHasher> Iterator for Union<'a, T, S> {
             return Some(item);
         }
         self.second.next()
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let a = self.first.len();
+        let (b_low, b_high) = self.second.size_hint();
+        let low = a.saturating_add(b_low);
+        let high = b_high.and_then(|h| a.checked_add(h));
+        (low, high)
     }
 }
 
@@ -586,6 +700,24 @@ pub struct SymmetricDifference<'a, T, S1, S2> {
     second: Difference<'a, T, S1>,
 }
 
+impl<'a, T, S1, S2> Clone for SymmetricDifference<'a, T, S1, S2> {
+    #[inline]
+    fn clone(&self) -> SymmetricDifference<'a, T, S1, S2> {
+        SymmetricDifference {
+            first: self.first.clone(),
+            second: self.second.clone(),
+        }
+    }
+}
+
+impl<'a, T: fmt::Debug + Hash + Eq, S1: BuildHasher, S2: BuildHasher> fmt::Debug
+    for SymmetricDifference<'a, T, S1, S2>
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.clone()).finish()
+    }
+}
+
 impl<'a, T: Hash + Eq, S1: BuildHasher, S2: BuildHasher> Iterator
     for SymmetricDifference<'a, T, S1, S2>
 {
@@ -596,6 +728,15 @@ impl<'a, T: Hash + Eq, S1: BuildHasher, S2: BuildHasher> Iterator
             return Some(item);
         }
         self.second.next()
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let (a_low, a_high) = self.first.size_hint();
+        let (b_low, b_high) = self.second.size_hint();
+        let low = a_low.saturating_add(b_low);
+        let high = a_high.and_then(|ah| b_high.and_then(|bh| ah.checked_add(bh)));
+        (low, high)
     }
 }
 
@@ -651,6 +792,56 @@ impl<T, S> Index<usize> for IndexSet<T, S> {
     #[track_caller]
     fn index(&self, index: usize) -> &T {
         self.get_index(index).expect("IndexSet index out of bounds")
+    }
+}
+
+impl<T: Hash + Eq, const N: usize> From<[T; N]> for IndexSet<T, RandomState> {
+    fn from(arr: [T; N]) -> IndexSet<T, RandomState> {
+        let mut set = IndexSet::with_capacity(N);
+        for v in arr {
+            set.insert(v);
+        }
+        set
+    }
+}
+
+impl<'a, 'b, T: Hash + Eq + Clone, S1: BuildHasher + Default, S2: BuildHasher>
+    BitOr<&'b IndexSet<T, S2>> for &'a IndexSet<T, S1>
+{
+    type Output = IndexSet<T, S1>;
+
+    fn bitor(self, rhs: &'b IndexSet<T, S2>) -> IndexSet<T, S1> {
+        self.union(rhs).cloned().collect()
+    }
+}
+
+impl<'a, 'b, T: Hash + Eq + Clone, S1: BuildHasher + Default, S2: BuildHasher>
+    BitAnd<&'b IndexSet<T, S2>> for &'a IndexSet<T, S1>
+{
+    type Output = IndexSet<T, S1>;
+
+    fn bitand(self, rhs: &'b IndexSet<T, S2>) -> IndexSet<T, S1> {
+        self.intersection(rhs).cloned().collect()
+    }
+}
+
+impl<'a, 'b, T: Hash + Eq + Clone, S1: BuildHasher + Default, S2: BuildHasher>
+    Sub<&'b IndexSet<T, S2>> for &'a IndexSet<T, S1>
+{
+    type Output = IndexSet<T, S1>;
+
+    fn sub(self, rhs: &'b IndexSet<T, S2>) -> IndexSet<T, S1> {
+        self.difference(rhs).cloned().collect()
+    }
+}
+
+impl<'a, 'b, T: Hash + Eq + Clone, S1: BuildHasher + Default, S2: BuildHasher>
+    BitXor<&'b IndexSet<T, S2>> for &'a IndexSet<T, S1>
+{
+    type Output = IndexSet<T, S1>;
+
+    fn bitxor(self, rhs: &'b IndexSet<T, S2>) -> IndexSet<T, S1> {
+        self.symmetric_difference(rhs).cloned().collect()
     }
 }
 

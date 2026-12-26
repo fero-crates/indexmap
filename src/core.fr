@@ -5,7 +5,7 @@
 //! deletion (no tombstones). Because each bucket caches its 64-bit hash, resizing,
 //! reordering, and deletion never need to re-hash keys.
 
-use std::{cmp::Ordering, mem};
+use std::{cmp::Ordering, mem, ops::Drop};
 
 use crate::equivalent::Equivalent;
 
@@ -30,12 +30,52 @@ fn buckets_for_capacity(cap: usize) -> usize {
         .and_then(|n| n.checked_add(2))
         .map(|n| n / 3)
         .expect("indexmap capacity overflow");
-    min_buckets.max(MIN_BUCKETS).next_power_of_two()
+    min_buckets
+        .max(MIN_BUCKETS)
+        .checked_next_power_of_two()
+        .expect("indexmap capacity overflow")
 }
 
 #[inline]
 fn max_len_for_buckets(buckets: usize) -> usize {
     if buckets == 0 { 0 } else { (buckets / 4) * 3 }
+}
+
+/// Drop guard that rebuilds `core.indices` in place even if a user closure panics mid-operation.
+struct RebuildGuard<'a, K, V> {
+    core: &'a mut Core<K, V>,
+}
+
+impl<'a, K, V> Drop for RebuildGuard<'a, K, V> {
+    fn drop(&mut self) {
+        self.core.rebuild_indices_in_place();
+    }
+}
+
+/// Drop guard for [`Core::retain`] that compacts unvisited tail elements and rebuilds `indices`
+/// in place if the `keep` predicate panics mid-iteration.
+struct RetainGuard<'a, K, V> {
+    core: &'a mut Core<K, V>,
+    write: usize,
+    read: usize,
+    removed_any: bool,
+}
+
+impl<'a, K, V> Drop for RetainGuard<'a, K, V> {
+    fn drop(&mut self) {
+        if self.removed_any {
+            let len = self.core.entries.len();
+            while self.read < len {
+                if self.write != self.read {
+                    self.core.entries.swap(self.write, self.read);
+                }
+                self.write += 1;
+                self.read += 1;
+            }
+            self.core.entries.truncate(self.write);
+            self.core.rebuild_indices_in_place();
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -118,13 +158,40 @@ impl<K, V> Core<K, V> {
         if len >= self.entries.len() {
             return;
         }
+        if len == 0 {
+            self.clear();
+            return;
+        }
         while self.entries.len() > len {
             let _ = self.pop();
         }
     }
 
+    /// Rebuilds the hash index table in place without allocating when bucket count is unchanged.
+    pub(crate) fn rebuild_indices_in_place(&mut self) {
+        let len = self.indices.len();
+        if len == 0 {
+            return;
+        }
+        for slot in self.indices.iter_mut() {
+            *slot = EMPTY;
+        }
+        let mask = len - 1;
+        for (i, bucket) in self.entries.iter().enumerate() {
+            let mut slot = (bucket.hash as usize) & mask;
+            while self.indices[slot] != EMPTY {
+                slot = (slot + 1) & mask;
+            }
+            self.indices[slot] = i;
+        }
+    }
+
     /// Rebuilds the hash index table from `self.entries` at the given power-of-two bucket count.
     pub(crate) fn rebuild_indices(&mut self, new_buckets: usize) {
+        if new_buckets == self.indices.len() {
+            self.rebuild_indices_in_place();
+            return;
+        }
         if new_buckets == 0 {
             self.indices = Vec::new();
             return;
@@ -247,18 +314,39 @@ impl<K, V> Core<K, V> {
         (idx, None)
     }
 
+    /// Replaces the stored key and value if an equivalent key already exists, or appends a new
+    /// entry. Returns `(index, old_key)`.
+    pub(crate) fn replace_key_full(&mut self, hash: u64, key: K, value: V) -> (usize, Option<K>)
+    where
+        K: Eq,
+    {
+        if let Some(idx) = self.get_index_of(hash, &key) {
+            let old_key = mem::replace(&mut self.entries[idx].key, key);
+            self.entries[idx].value = value;
+            return (idx, Some(old_key));
+        }
+        let idx = self.push_entry(hash, key, value);
+        (idx, None)
+    }
+
     /// Inserts `(hash, key, value)` at position `index`, shifting subsequent entries right.
     /// If an equivalent key already exists, updates its value and moves it to `index`.
+    ///
+    /// Panics if `index > self.len()`, or if the key already exists and `index == self.len()`.
     pub(crate) fn shift_insert(&mut self, index: usize, hash: u64, key: K, value: V) -> Option<V>
     where
         K: Eq,
     {
         if let Some(existing) = self.get_index_of(hash, &key) {
+            assert!(
+                index < self.entries.len(),
+                "shift_insert index out of bounds for existing key"
+            );
             let old = mem::replace(&mut self.entries[existing].value, value);
-            let target = index.min(self.entries.len() - 1);
-            self.move_index(existing, target);
+            self.move_index(existing, index);
             return Some(old);
         }
+        assert!(index <= self.entries.len(), "shift_insert index out of bounds");
         let end = self.push_entry(hash, key, value);
         if index < end {
             self.move_index(end, index);
@@ -277,22 +365,18 @@ impl<K, V> Core<K, V> {
     where
         K: Eq,
     {
+        assert!(index <= self.entries.len(), "insert_before index out of bounds");
         if let Some(existing) = self.get_index_of(hash, &key) {
             let old = mem::replace(&mut self.entries[existing].value, value);
-            let target = if existing < index {
-                index.saturating_sub(1).min(self.entries.len() - 1)
-            } else {
-                index.min(self.entries.len() - 1)
-            };
+            let target = if existing < index { index - 1 } else { index };
             self.move_index(existing, target);
             return (target, Some(old));
         }
         let end = self.push_entry(hash, key, value);
-        let target = index.min(end);
-        if target < end {
-            self.move_index(end, target);
+        if index < end {
+            self.move_index(end, index);
         }
-        (target, None)
+        (index, None)
     }
 
     /// Removes and returns the entry at `index` in O(1) by swapping it with the last entry.
@@ -357,83 +441,109 @@ impl<K, V> Core<K, V> {
         self.indices[slot_b] = a;
     }
 
-    /// Moves the entry at `from` to `to`, shifting intervening entries while preserving their
-    /// relative order.
+    /// Moves the entry at `from` to `to`, shifting intervening entries in O(|from - to|) without
+    /// allocating.
     pub(crate) fn move_index(&mut self, from: usize, to: usize) {
         assert!(from < self.entries.len(), "index `from` out of bounds");
         assert!(to < self.entries.len(), "index `to` out of bounds");
         if from == to {
             return;
         }
+        let moved_slot = self.find_slot_by_index(self.entries[from].hash, from);
+        let moved = self.entries.remove(from);
+        self.entries.insert(to, moved);
+
         if from < to {
-            let moved = self.entries.remove(from);
-            self.entries.insert(to, moved);
+            for i in from..to {
+                let s = self.find_slot_by_index(self.entries[i].hash, i + 1);
+                self.indices[s] = i;
+            }
         } else {
-            let moved = self.entries.remove(from);
-            self.entries.insert(to, moved);
+            for i in (to + 1..=from).rev() {
+                let s = self.find_slot_by_index(self.entries[i].hash, i - 1);
+                self.indices[s] = i;
+            }
         }
-        let buckets = self.indices.len();
-        self.rebuild_indices(buckets);
+        self.indices[moved_slot] = to;
     }
 
-    /// Reverses the order of all entries in place.
+    /// Reverses the order of all entries in place without reallocating the hash index.
     pub(crate) fn reverse(&mut self) {
         self.entries.reverse();
-        let buckets = self.indices.len();
-        self.rebuild_indices(buckets);
+        self.rebuild_indices_in_place();
     }
 
     /// Retains only entries matching `keep`, preserving the order of remaining entries.
+    /// Panic-safe: if `keep` panics, unvisited entries are kept and `indices` stays consistent.
     pub(crate) fn retain<F: FnMut(&K, &mut V) -> bool>(&mut self, mut keep: F) {
-        let mut write = 0usize;
         let len = self.entries.len();
-        let mut removed_any = false;
-        let mut read = 0usize;
-        while read < len {
+        let mut guard = RetainGuard {
+            core: self,
+            write: 0,
+            read: 0,
+            removed_any: false,
+        };
+        while guard.read < len {
+            let idx = guard.read;
             let keep_entry = {
-                let bucket = &mut self.entries[read];
+                let bucket = &mut guard.core.entries[idx];
                 keep(&bucket.key, &mut bucket.value)
             };
             if keep_entry {
-                if write != read {
-                    self.entries.swap(write, read);
+                if guard.write != idx {
+                    guard.core.entries.swap(guard.write, idx);
                 }
-                write += 1;
+                guard.write += 1;
             } else {
-                removed_any = true;
+                guard.removed_any = true;
             }
-            read += 1;
-        }
-        if removed_any {
-            self.entries.truncate(write);
-            let buckets = self.indices.len();
-            self.rebuild_indices(buckets);
+            guard.read += 1;
         }
     }
 
-    /// Sorts entries using a stable comparator and rebuilds the hash index.
+    /// Sorts entries using a stable comparator and rebuilds the hash index in place (panic-safe).
     pub(crate) fn sort_by<F: FnMut(&K, &V, &K, &V) -> Ordering>(&mut self, mut cmp: F) {
-        self.entries
+        let guard = RebuildGuard { core: self };
+        guard
+            .core
+            .entries
             .sort_by(|a, b| cmp(&a.key, &a.value, &b.key, &b.value));
-        let buckets = self.indices.len();
-        self.rebuild_indices(buckets);
     }
 
-    /// Sorts entries using an unstable comparator and rebuilds the hash index.
+    /// Sorts entries using an unstable comparator and rebuilds the hash index in place
+    /// (panic-safe).
     pub(crate) fn sort_unstable_by<F: FnMut(&K, &V, &K, &V) -> Ordering>(&mut self, mut cmp: F) {
-        self.entries
+        let guard = RebuildGuard { core: self };
+        guard
+            .core
+            .entries
             .sort_unstable_by(|a, b| cmp(&a.key, &a.value, &b.key, &b.value));
-        let buckets = self.indices.len();
-        self.rebuild_indices(buckets);
     }
 
-    /// Replaces `self.entries` with an empty Vec and clears the hash index, returning the drained
-    /// buckets in order.
-    pub(crate) fn take_entries(&mut self) -> Vec<Bucket<K, V>> {
+    /// Splits entries at `at`, keeping `[0, at)` in `self` and returning `[at, len)` in a new
+    /// [`Core`].
+    pub(crate) fn split_off(&mut self, at: usize) -> Core<K, V> {
+        assert!(at <= self.entries.len(), "split_off index out of bounds");
+        let right_entries = self.entries.split_off(at);
+        let mut right = Core {
+            entries: right_entries,
+            indices: Vec::new(),
+        };
+        if !right.entries.is_empty() {
+            let right_buckets = buckets_for_capacity(right.entries.len());
+            right.rebuild_indices(right_buckets);
+        }
+        self.rebuild_indices_in_place();
+        right
+    }
+
+    /// Clears the hash index and returns a draining iterator over `self.entries` while preserving
+    /// allocated capacity in both `entries` and `indices`.
+    pub(crate) fn drain_entries(&mut self) -> std::vec::Drain<'_, Bucket<K, V>> {
         for slot in self.indices.iter_mut() {
             *slot = EMPTY;
         }
-        mem::take(&mut self.entries)
+        self.entries.drain(..)
     }
 }
 

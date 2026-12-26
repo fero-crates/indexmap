@@ -49,6 +49,15 @@
 
 #![deny(missing_docs)]
 
+#[doc(hidden)]
+pub mod __private {
+    pub macro_rules! __replace_expr {
+        ($_t:expr, $sub:expr) => {
+            $sub
+        };
+    }
+}
+
 mod core;
 mod equivalent;
 pub mod map;
@@ -62,7 +71,7 @@ pub use set::IndexSet;
 
 /// Creates an [`IndexMap`] from a list of `key => value` pairs.
 ///
-/// Entries are inserted in the exact order listed.
+/// Preallocates exact capacity for the listed entries and inserts them in order.
 ///
 /// # Examples
 ///
@@ -82,7 +91,8 @@ pub macro_rules! indexmap {
         $crate::IndexMap::new()
     };
     ($($key:expr => $value:expr),+ $(,)?) => {{
-        let mut __map = $crate::IndexMap::new();
+        let __cap = 0usize $(+ $crate::__private::__replace_expr!($key, 1usize))+;
+        let mut __map = $crate::IndexMap::with_capacity(__cap);
         $(
             __map.insert($key, $value);
         )+
@@ -92,7 +102,7 @@ pub macro_rules! indexmap {
 
 /// Creates an [`IndexSet`] from a list of values.
 ///
-/// Values are inserted in the exact order listed.
+/// Preallocates exact capacity for the listed values and inserts them in order.
 ///
 /// # Examples
 ///
@@ -108,7 +118,8 @@ pub macro_rules! indexset {
         $crate::IndexSet::new()
     };
     ($($value:expr),+ $(,)?) => {{
-        let mut __set = $crate::IndexSet::new();
+        let __cap = 0usize $(+ $crate::__private::__replace_expr!($value, 1usize))+;
+        let mut __set = $crate::IndexSet::with_capacity(__cap);
         $(
             __set.insert($value);
         )+
